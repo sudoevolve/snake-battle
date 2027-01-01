@@ -24657,6 +24657,9 @@ inline void android_handle_cmd(AndroidApp* app, int32_t cmd) {
             for (int i = 0; i < 3; ++i) s->btn_down[i] = false;
             s->gesture_axis = 0;
             s->touch_scroll = false;
+            // 多指触点一并清空：失焦 / 弹窗打断时不会留下卡住的摇杆手指
+            for (int i = 0; i < 4; ++i) { s->ptr_id[i] = -1; s->ptr_down[i] = false; s->ptr_pressed[i] = false; }
+            s->primary_ptr = -1;
             s->scroll_rows.release();
             o->need_frame = true;
             break;
