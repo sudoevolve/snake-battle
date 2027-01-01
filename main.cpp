@@ -352,9 +352,13 @@ struct App {
 
     // ---- 输入（触屏 + 桌面共用）----
     sn::V2 last_dir{1.0f, 0.0f};
-    sn::V2 touch_dir{1.0f, 0.0f};
     bool touch_boost = false;
-    bool touch_dragging = false;
+    /// 每根手指各用一个浮动虚拟摇杆：按下点为圆心，拖动向量决定蛇的朝向（天然支持多指）
+    struct SteerFinger {
+        bool active = false;
+        sn::V2 anchor;
+    };
+    SteerFinger steer[4];
     uint8_t pending_action = 0;
 
     // ---- 客户端视图 ----
@@ -457,6 +461,12 @@ void parse_roster(App& app, const std::string& data) {
     }
 }
 
+/** @brief 清空触屏输入状态（返回菜单 / 开局时调用）：松开加速开关与所有摇杆手指。 */
+void reset_touch_state(App& app) {
+    app.touch_boost = false;
+    for (auto& sf : app.steer) sf.active = false;
+}
+
 void leave_to_menu(App& app, const std::string& msg = std::string()) {
     if (app.is_host) app.server.stop();
     if (app.online && !app.is_host) app.client.stop();
@@ -472,7 +482,7 @@ void leave_to_menu(App& app, const std::string& msg = std::string()) {
     app.view_missiles.clear();
     app.have_snap = false;
     app.screen = SCR_MENU;
-    app.touch_boost = false;
+    reset_touch_state(app);
     app.pending_action = 0;
     if (!msg.empty()) set_status(app, msg, 5.0f);
 }
@@ -511,7 +521,7 @@ void start_offline(App& app) {
     app.cam_init = false;
     app.last_killer.clear();
     app.last_killer_wall = false;
-    app.touch_boost = false;
+    reset_touch_state(app);
     app.pending_action = 0;
     app.last_dir = sn::V2(1.0f, 0.0f);
     trace("[game] offline mode=%d ai=%d", (int)m, ai);
@@ -586,7 +596,7 @@ void start_client_game(App& app) {
     app.send_timer = 0.0f;
     app.last_killer.clear();
     app.last_killer_wall = false;
-    app.touch_boost = false;
+    reset_touch_state(app);
     app.pending_action = 0;
     app.last_dir = sn::V2(1.0f, 0.0f);
     app.screen = SCR_GAME;
@@ -638,7 +648,7 @@ void host_start_game(App& app) {
     app.cam_init = false;
     app.last_killer.clear();
     app.last_killer_wall = false;
-    app.touch_boost = false;
+    reset_touch_state(app);
     app.pending_action = 0;
     app.last_dir = sn::V2(1.0f, 0.0f);
     app.screen = SCR_GAME;
@@ -1524,6 +1534,9 @@ void draw_menu_touch(Ui& ui, App& app, const ef::Palette& p) {
     ef::registration_strip(ui, 14, H - 22.0f, 3.0f, 20.0f);
     if (!app.status.empty())
         ef::tracked_text(ui, app.status, Rect(14, H - 42.0f, W - 28, 16), p.alert, 11.0f, 600, 0.4f, Align::Left);
+    else
+        ef::tracked_text(ui, "操作：按住屏幕任意处拖动 = 浮动摇杆转向（可多指）· 右下「加速」点按切换",
+                         Rect(14, H - 42.0f, W - 28, 16), p.ink_tertiary, 10.0f, 600, 0.4f, Align::Left);
 }
 
 // ---------------------------------------------------------------------------
@@ -2093,10 +2106,12 @@ void draw_world(Ui& ui, App& app, const std::vector<FrameSnake>& fs, const ef::P
 
             const std::vector<sn::V2>& b = *s.body;
             const size_t m = b.size();
-            const float inv = (s.flags & SF_INVULN) ? (0.45f + 0.55f * std::fabs(std::sin(ui.time() * 17.0f))) : 1.0f;
+            const bool invuln = (s.flags & SF_INVULN) != 0;
+            const float inv = invuln ? (0.45f + 0.55f * std::fabs(std::sin(ui.time() * 17.0f))) : 1.0f;
             const Color base = snake_color(s.color);
-            const Color col = fade(base, inv);
-            const Color outl = fade(edge, 0.92f * inv);
+            const Color col = invuln ? fade(base, inv) : base;
+            // 不无敌时轮廓用 100% 不透明：raster_circle 对不透明色走整行快填，比半透明逐像素混合快数倍
+            const Color outl = invuln ? fade(edge, 0.92f * inv) : edge;
             const Color teamc = teams ? team_color(s.team) : base;
 
             // 尾部渐细
@@ -2116,19 +2131,32 @@ void draw_world(Ui& ui, App& app, const std::vector<FrameSnake>& fs, const ef::P
                 ui.fill_circle(fx, fy, s.radius * 0.7f * fl, Color::hex(0xFFE24A).with_alpha(220));
             }
 
-            if (s.boosting) ui.fill_circle(s.head.x, s.head.y, s.radius * 2.1f, fade(base, 0.18f));
-            if (is_me) ui.fill_circle(s.head.x, s.head.y, s.radius * 2.0f, fade(base, 0.10f));
+            if (s.boosting) ui.fill_circle(s.head.x, s.head.y, s.radius * 1.85f, fade(base, 0.18f));
+            if (is_me) ui.fill_circle(s.head.x, s.head.y, s.radius * 1.8f, fade(base, 0.10f));
             if (teams) ui.fill_circle(s.head.x, s.head.y, s.radius + 5.0f, fade(teamc, 0.95f * inv));
 
             // 身体：每 2~3 个采样点画一个圆（采样间距 0.33r，叠起来仍然连续），长蛇再抽稀
             const size_t stride = std::max<size_t>(2, (m + 319) / 320);
-            for (size_t k = 0; k < m; k += stride) ui.fill_circle(b[k].x, b[k].y, seg_r(k) + 2.2f, outl);
-            if ((m - 1) % stride != 0) ui.fill_circle(b[m - 1].x, b[m - 1].y, seg_r(m - 1) + 2.2f, outl);
-            for (size_t k = 0; k < m; k += stride) ui.fill_circle(b[k].x, b[k].y, seg_r(k), col);
-            if ((m - 1) % stride != 0) ui.fill_circle(b[m - 1].x, b[m - 1].y, seg_r(m - 1), col);
+            // 视野剔除：只画落在可见区域（含半径余量）里的节点。长蛇大半截在屏幕外时省掉大量填充
+            const float cull = s.radius * 1.5f + 10.0f;
+            const float bx0 = wx0 - cull, bx1 = wx1 + cull, by0 = wy0 - cull, by1 = wy1 + cull;
+            auto vis = [&](const sn::V2& q) {
+                return q.x >= bx0 && q.x <= bx1 && q.y >= by0 && q.y <= by1;
+            };
+            for (size_t k = 0; k < m; k += stride) {
+                if (!vis(b[k])) continue;
+                ui.fill_circle(b[k].x, b[k].y, seg_r(k) + 2.2f, outl);
+            }
+            if ((m - 1) % stride != 0 && vis(b[m - 1])) ui.fill_circle(b[m - 1].x, b[m - 1].y, seg_r(m - 1) + 2.2f, outl);
+            for (size_t k = 0; k < m; k += stride) {
+                if (!vis(b[k])) continue;
+                ui.fill_circle(b[k].x, b[k].y, seg_r(k), col);
+            }
+            if ((m - 1) % stride != 0 && vis(b[m - 1])) ui.fill_circle(b[m - 1].x, b[m - 1].y, seg_r(m - 1), col);
 
             // 亮色鳞片条纹（蛇皮纹理，随身体节点交替）
             for (size_t k = stride; k < m; k += stride * 3) {
+                if (!vis(b[k])) continue;
                 ui.fill_circle(b[k].x, b[k].y, seg_r(k) * 0.46f, fade(base.lighten(0.32f), 0.5f * inv));
             }
 
@@ -2138,9 +2166,9 @@ void draw_world(Ui& ui, App& app, const std::vector<FrameSnake>& fs, const ef::P
             for (int side = -1; side <= 1; side += 2) {
                 const float ex = s.head.x + d.x * s.radius * 0.34f + pp.x * s.radius * 0.44f * side;
                 const float ey = s.head.y + d.y * s.radius * 0.34f + pp.y * s.radius * 0.44f * side;
-                ui.fill_circle(ex, ey, s.radius * 0.33f, fade(Color::white(), inv));
+                ui.fill_circle(ex, ey, s.radius * 0.33f, invuln ? fade(Color::white(), inv) : Color::white());
                 ui.fill_circle(ex + d.x * s.radius * 0.11f, ey + d.y * s.radius * 0.11f, s.radius * 0.17f,
-                               fade(edge, inv));
+                               invuln ? fade(edge, inv) : edge);
             }
 
             // 护盾 / 头盔触发：能量罩
@@ -2687,6 +2715,24 @@ void draw_hud_touch(Ui& ui, App& app, const std::vector<FrameSnake>& fs, const e
         }
     }
 
+    // 浮动摇杆指示：按下处画圆环，手指偏离处画实心圆点（提示此刻的转向意图）
+    {
+        const Input& cin = ui.raw_input();
+        for (int i = 0; i < 4; ++i) {
+            if (!app.steer[i].active) continue;
+            const Input::TouchPoint& tp = cin.touches[i];
+            const float ax = app.steer[i].anchor.x, ay = app.steer[i].anchor.y;
+            ui.fill_circle(ax, ay, 34.0f, fade(p.ink, 0.07f));
+            ui.stroke_rect(Rect(ax - 34.0f, ay - 34.0f, 68.0f, 68.0f), fade(p.ink, 0.32f), 34.0f, 1.6f);
+            sn::V2 d(tp.x - ax, tp.y - ay);
+            const float dl = sn::len(d);
+            if (dl > 12.0f) {
+                const sn::V2 n = d * (std::min(dl, 34.0f) / dl);
+                ui.fill_circle(ax + n.x, ay + n.y, 11.0f, fade(p.action, 0.85f));
+            }
+        }
+    }
+
     // 顶部居中战报（2 行）
     {
         float fy = 38.0f;
@@ -2893,35 +2939,48 @@ void draw_game(Ui& ui, App& app, float dt) {
 
     if (app.touch) {
         const TouchBtns tb = touch_buttons(W, H);
-        if (in.pressed[0]) {
-            const float mx = in.mouse.x, my = in.mouse.y;
-            if (tb.boost.contains(mx, my)) {
-                app.touch_boost = !app.touch_boost;
-            } else if (tb.shield.contains(mx, my)) {
-                action |= 1;
-            } else if (tb.missile.contains(mx, my)) {
-                action |= 2;
-            } else if (tb.exit_btn.contains(mx, my)) {
-                if (app.is_client()) leave_to_menu(app, "已离开房间");
-                else if (app.is_host) leave_to_menu(app, "房间已关闭");
-                else leave_to_menu(app, "已返回主菜单");
-                return;
+        // 按钮是否真的显示（没有道具时不占手势区，避免按到空白角落却转不了向）
+        bool has_shield_btn = false, has_missile_btn = false;
+        if (app.is_client()) {
+            for (const auto& vs : app.view) if (vs.id == app.local_id) {
+                has_shield_btn = vs.shield_held > 0;
+                has_missile_btn = vs.missiles > 0;
             }
+        } else if (const sn::Snake* ws = app.world.find(app.local_id)) {
+            has_shield_btn = ws->shield_held > 0;
+            has_missile_btn = ws->missiles > 0;
         }
-        if (in.down[0]) {
-            const float mx = in.mouse.x, my = in.mouse.y;
-            const bool over_btn = tb.boost.contains(mx, my) || tb.shield.contains(mx, my) ||
-                                  tb.missile.contains(mx, my) || tb.exit_btn.contains(mx, my);
-            if (!over_btn) {
-                // 虚拟摇杆：按住屏幕任意位置，蛇头朝「触点相对屏幕中心」的方向走
-                const sn::V2 d(mx - W * 0.5f, my - H * 0.5f);
-                if (sn::len2(d) > 49.0f) {
-                    app.last_dir = sn::norm(d);
-                    app.touch_dragging = true;
+        // 多指操作：每根手指独立处理。按下的位置决定它是「按钮手指」还是「摇杆手指」；
+        // 摇杆手指的按下点就是圆心，拖动向量 = 当前触点 - 圆心，超过死区后即改变朝向。
+        // 这样左右手拇指都能在舒服的位置操作，右手点加速 / 护盾 / 导弹也不影响转向。
+        for (int i = 0; i < 4; ++i) {
+            const Input::TouchPoint& tp = in.touches[i];
+            if (!tp.down && !tp.pressed) {
+                app.steer[i].active = false;
+                continue;
+            }
+            if (tp.pressed) {
+                if (tb.boost.contains(tp.x, tp.y)) {
+                    app.touch_boost = !app.touch_boost;
+                } else if (has_shield_btn && tb.shield.contains(tp.x, tp.y)) {
+                    action |= 1;
+                } else if (has_missile_btn && tb.missile.contains(tp.x, tp.y)) {
+                    action |= 2;
+                } else if (tb.exit_btn.contains(tp.x, tp.y)) {
+                    if (app.is_client()) leave_to_menu(app, "已离开房间");
+                    else if (app.is_host) leave_to_menu(app, "房间已关闭");
+                    else leave_to_menu(app, "已返回主菜单");
+                    return;
+                } else {
+                    app.steer[i].active = true;
+                    app.steer[i].anchor = sn::V2(tp.x, tp.y);
                 }
             }
-        } else {
-            app.touch_dragging = false;
+            if (tp.down && app.steer[i].active) {
+                const sn::V2 d(tp.x - app.steer[i].anchor.x, tp.y - app.steer[i].anchor.y);
+                if (sn::len2(d) > 12.0f * 12.0f) app.last_dir = sn::norm(d);
+            }
+            if (!tp.down) app.steer[i].active = false;
         }
         want_dir = app.last_dir;
         boost = app.touch_boost;
@@ -3288,7 +3347,12 @@ int run_app(WindowConfig cfg, bool touch) {
 static void snake_android_main(aino::detail::AndroidApp* a) {
     aino::WindowConfig cfg;
     cfg.native_surface = a->window;
-    cfg.render_scale = 0.0f;   // 跟满窗口物理分辨率
+    // 渲染按「逻辑像素 × 1.5」出图（约 720p 宽度的手机上是 590~620 px 宽），
+    // 再由系统放大到屏幕：光栅化像素数只有满物理分辨率的三分之一左右，帧率翻倍以上。
+    cfg.render_density = 1.5f;
+    cfg.render_max_pixels = 1.1e6f;
+    cfg.raw_touch = true;      // 关闭滑动手势判别，多指触点直通游戏
+    cfg.anim_fps = 60.0f;
     cfg.ime_java_class = "dev.aino.bridge.AinoImeView";
     cfg.title = "Snake Battle";
     run_app(cfg, true);

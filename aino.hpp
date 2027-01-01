@@ -1478,6 +1478,18 @@ struct Input {
     bool pointer_hover = true;
     /** @brief 当前触摸手势已转为滚动，坐标仅用于滚动路由。 */
     bool touch_scrolling = false;
+    /** @brief 单个触点（手指）的状态；坐标为逻辑坐标。 */
+    struct TouchPoint {
+        float x = 0.0f;
+        float y = 0.0f;
+        bool down = false;      ///< 当前按住
+        bool pressed = false;   ///< 本帧刚按下
+        bool released = false;  ///< 本帧刚抬起
+    };
+    /** @brief 本帧各触点状态（Android 多指按固定槽位上报，最多 4 根；桌面由鼠标填 touches[0]）。 */
+    TouchPoint touches[4];
+    /** @brief 当前按下的触点数。 */
+    int touch_count = 0;
     // IME 范围编辑不能压成按键布尔值。提交与删除保留到达顺序，长度由输入法指定。
     struct TextEdit {
         enum Kind { Commit, DeleteSurrounding } kind = Commit;
@@ -3561,6 +3573,27 @@ struct WindowConfig {
      * @note 正数钳制到 0.25..1，非正数使用 1；应为有限值。缩小缓冲由系统放大，逻辑布局尺寸保持一致。
      */
     float render_scale = 0.0f;
+
+    /**
+     * @brief Android 自动渲染密度：缓冲按「逻辑像素 × 该值」分配（0 = 不启用）。
+     * @note 仅当 render_scale <= 0 时生效；实际倍率还会被 render_max_pixels 限制。
+     *       高分屏手机用它把光栅化像素量压到约 1.5 倍逻辑尺寸，清晰度接近桌面 150% 缩放，
+     *       帧预算却只有满物理分辨率的三分之一。其他平台忽略。
+     */
+    float render_density = 0.0f;
+
+    /**
+     * @brief Android 自动渲染分辨率的像素数上限（0 = 不限制）。
+     * @note 与 render_density 配合使用：超过上限时按比例缩小缓冲。其他平台忽略。
+     */
+    float render_max_pixels = 0.0f;
+
+    /**
+     * @brief 原始触摸模式（Android）：关闭「竖向滑动 = 滚动」的手势判别。
+     * @note 开启后按住到抬起全程保持按压并持续更新坐标，多指同按也不会取消按压；
+     *       配合 Input::touches 可做虚拟摇杆与多指按钮。其他平台忽略（桌面把鼠标映射为 touches[0]）。
+     */
+    bool raw_touch = false;
 };
 
 /**
@@ -17831,6 +17864,15 @@ inline void win_feed_input(Win32State* s) {
     }
     in.dragging = s->btn_down[0];
 
+    // 桌面预览触屏布局：鼠标当作第一根手指上报，方便在 Windows 上测试触屏界面
+    in.touch_count = in.down[0] ? 1 : 0;
+    in.touches[0].x = in.mouse.x;
+    in.touches[0].y = in.mouse.y;
+    in.touches[0].down = in.down[0];
+    in.touches[0].pressed = in.pressed[0];
+    in.touches[0].released = in.released[0];
+    for (int i = 1; i < 4; ++i) in.touches[i] = Input::TouchPoint{};
+
     s->btn_pressed[0] = s->btn_pressed[1] = s->btn_pressed[2] = false;
     s->btn_released[0] = s->btn_released[1] = s->btn_released[2] = false;
     s->wheel = 0.0f;
@@ -23805,6 +23847,14 @@ struct AndroidState {
 
     // 输入缓存：字段与 X11State 同构，坐标为窗口物理像素，feed 时统一除 scale。
     float mx = -1e6f, my = -1e6f;
+    // 多指触点（最多 4 根）：槽位按手指 id 固定，抬起后留 released 一帧
+    int32_t ptr_id[4] = {-1, -1, -1, -1};
+    float   ptr_x[4] = {0, 0, 0, 0};
+    float   ptr_y[4] = {0, 0, 0, 0};
+    bool    ptr_down[4] = {false, false, false, false};
+    bool    ptr_pressed[4] = {false, false, false, false};
+    bool    ptr_released[4] = {false, false, false, false};
+    int32_t primary_ptr = -1;
     bool  btn_down[3] = {false, false, false};
     bool  btn_pressed[3] = {false, false, false};
     bool  btn_released[3] = {false, false, false};
@@ -24228,16 +24278,24 @@ inline void android_surface_resized(AndroidState* s) {
     if (s->app && s->app->config) density = AConfiguration_getDensity(s->app->config);
     if (density <= 0) density = 160;
     const float ds = o->cfg.high_dpi ? clampf(float(density) / 160.0f, 1.0f, 4.0f) : 1.0f;
-    // render_scale：0 = 跟满当前窗口的物理分辨率（清晰度优先；每次窗口尺寸
-    // 变化都按新尺寸重设缓冲，转屏/分屏自动跟随）。想省电可以显式给 <1 的值。
-    float rs = o->cfg.render_scale;
-    if (!std::isfinite(rs) || rs <= 0.0f) rs = 1.0f;
-    rs = clampf(rs, 0.25f, 1.0f);
     // 先恢复系统尺寸；否则重复 resize 会再次缩小上一次已经缩放过的缓冲。
     ANativeWindow_setBuffersGeometry(win, 0, 0, WINDOW_FORMAT_RGBA_8888);
     const int32_t pw = ANativeWindow_getWidth(win);
     const int32_t ph = ANativeWindow_getHeight(win);
     if (pw <= 0 || ph <= 0) return;
+    // render_scale：显式给 (0,1] 就用它；为 0 时按 render_density / render_max_pixels 自动算
+    // （都没设 = 跟满物理分辨率）。每次窗口尺寸变化都按新尺寸重设，转屏/分屏自动跟随。
+    float rs = o->cfg.render_scale;
+    if (!std::isfinite(rs) || rs <= 0.0f) {
+        rs = 1.0f;
+        if (std::isfinite(o->cfg.render_density) && o->cfg.render_density > 0.0f)
+            rs = std::min(rs, o->cfg.render_density / ds);
+        if (std::isfinite(o->cfg.render_max_pixels) && o->cfg.render_max_pixels > 0.0f) {
+            const float area = float(pw) * float(ph);
+            if (area > 0.0f) rs = std::min(rs, std::sqrt(o->cfg.render_max_pixels / area));
+        }
+    }
+    rs = clampf(rs, 0.25f, 1.0f);
     s->device_scale = ds;
     s->render_scale = rs;
     s->pw = pw;
@@ -24351,6 +24409,36 @@ inline void android_handle_key(AndroidState* s, AInputEvent* e, bool down) {
     s->owner->next_frame_at = std::chrono::steady_clock::now();
 }
 
+// 多指触点槽位：按手指 id 查找 / 分配 / 更新 / 抬起（抬起保留 released 一帧）。
+inline int android_ptr_slot(AndroidState* s, int32_t id) {
+    if (id < 0) return -1;
+    for (int i = 0; i < 4; ++i) if (s->ptr_id[i] == id) return i;
+    return -1;
+}
+inline int android_ptr_add(AndroidState* s, int32_t id, float px, float py) {
+    int slot = android_ptr_slot(s, id);
+    if (slot < 0) for (int i = 0; i < 4; ++i) if (s->ptr_id[i] < 0) { slot = i; break; }
+    if (slot < 0) return -1;
+    s->ptr_id[slot] = id;
+    s->ptr_x[slot] = px;
+    s->ptr_y[slot] = py;
+    s->ptr_down[slot] = true;
+    s->ptr_pressed[slot] = true;
+    s->ptr_released[slot] = false;
+    return slot;
+}
+inline void android_ptr_move(AndroidState* s, int32_t id, float px, float py) {
+    const int slot = android_ptr_slot(s, id);
+    if (slot >= 0) { s->ptr_x[slot] = px; s->ptr_y[slot] = py; }
+}
+inline void android_ptr_up(AndroidState* s, int32_t id) {
+    const int slot = android_ptr_slot(s, id);
+    if (slot < 0) return;
+    s->ptr_id[slot] = -1;
+    s->ptr_down[slot] = false;
+    s->ptr_released[slot] = true;
+}
+
 inline void android_touch_begin(AndroidState* s, float px, float py) {
     const float ds = s->owner->scale / s->render_scale;
     const uint64_t now = android_now_ms();
@@ -24377,6 +24465,8 @@ inline void android_touch_begin(AndroidState* s, float px, float py) {
 inline constexpr float kAinoTouchSlop = 24.0f;
 
 inline void android_touch_move(AndroidState* s, float px, float py) {
+    // 原始触摸模式：不做滚动手势判别，按住期间坐标持续跟随（游戏摇杆 / 拖动操作）
+    if (s->owner->cfg.raw_touch) { s->mx = px; s->my = py; return; }
     const float ds = s->owner->scale / s->render_scale;
     s->mx = px;
     s->my = py;
@@ -24434,14 +24524,23 @@ inline int32_t android_handle_input(AndroidApp* app, AInputEvent* e) {
         // v1 只跟第一根手指：POINTER_DOWN 视为转滚动，POINTER_UP 只在抬起的是
         // 指针 0 时才当作抬手（Android 移除指针后其余指针的下标会前移，不追）。
         const uint32_t action = uint32_t(AMotionEvent_getAction(e)) & AMOTION_EVENT_ACTION_MASK;
+        const uint32_t pindex = (uint32_t(AMotionEvent_getAction(e)) & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> 8;
         const float px = AMotionEvent_getX(e, 0);
         const float py = AMotionEvent_getY(e, 0);
+        const bool raw = s->owner->cfg.raw_touch;
         switch (action) {
-            case AMOTION_EVENT_ACTION_DOWN:
-                android_touch_begin(s, px, py);
+            case AMOTION_EVENT_ACTION_DOWN: {
+                const int32_t id = AMotionEvent_getPointerId(e, 0);
+                for (int i = 0; i < 4; ++i) { s->ptr_id[i] = -1; s->ptr_down[i] = false; s->ptr_pressed[i] = false; }
+                s->primary_ptr = id;
+                android_ptr_add(s, id, px, py);
+                android_touch_begin(s, px, py);   // 鼠标模拟照旧（菜单 / 按钮点击靠它）
                 break;
-            case AMOTION_EVENT_ACTION_POINTER_DOWN:
-                if (s->gesture_axis != 1) {   // 第二根手指：一律转入滚动
+            }
+            case AMOTION_EVENT_ACTION_POINTER_DOWN: {
+                const int32_t id = AMotionEvent_getPointerId(e, pindex);
+                android_ptr_add(s, id, AMotionEvent_getX(e, pindex), AMotionEvent_getY(e, pindex));
+                if (!raw && s->gesture_axis != 1) {   // 非原始模式：第二根手指一律转入滚动
                     s->gesture_axis = 1;
                     s->touch_scroll = true;
                     s->btn_down[0] = false;
@@ -24449,19 +24548,50 @@ inline int32_t android_handle_input(AndroidApp* app, AInputEvent* e) {
                     s->touch_last_y = py;
                 }
                 break;
+            }
             case AMOTION_EVENT_ACTION_MOVE:
-                android_touch_move(s, px, py);
+                if (raw) {
+                    // 多指：逐根更新坐标；鼠标模拟只跟随主触点，按压状态保持不变
+                    const size_t cnt = size_t(AMotionEvent_getPointerCount(e));
+                    for (size_t k = 0; k < cnt; ++k)
+                        android_ptr_move(s, AMotionEvent_getPointerId(e, k),
+                                         AMotionEvent_getX(e, k), AMotionEvent_getY(e, k));
+                    const int pslot = android_ptr_slot(s, s->primary_ptr);
+                    if (pslot >= 0) { s->mx = s->ptr_x[pslot]; s->my = s->ptr_y[pslot]; }
+                } else {
+                    android_touch_move(s, px, py);
+                }
                 break;
-            case AMOTION_EVENT_ACTION_UP:
+            case AMOTION_EVENT_ACTION_UP: {
+                android_ptr_up(s, AMotionEvent_getPointerId(e, 0));
                 s->mx = px; s->my = py;
                 android_touch_end(s, false, py);
+                s->primary_ptr = -1;
                 break;
+            }
             case AMOTION_EVENT_ACTION_POINTER_UP: {
-                const uint32_t index = (uint32_t(AMotionEvent_getAction(e)) & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> 8;
-                if (index == 0) android_touch_end(s, false, py);
+                const int32_t id = AMotionEvent_getPointerId(e, pindex);
+                android_ptr_up(s, id);
+                if (raw) {
+                    // 主触点抬起：若还有别的手指按着，就把它接成主触点继续按住；否则结束按压
+                    if (id == s->primary_ptr) {
+                        s->primary_ptr = -1;
+                        for (int i = 0; i < 4; ++i) if (s->ptr_down[i]) {
+                            s->primary_ptr = s->ptr_id[i];
+                            s->mx = s->ptr_x[i];
+                            s->my = s->ptr_y[i];
+                            break;
+                        }
+                        if (s->primary_ptr < 0) android_touch_end(s, false, py);
+                    }
+                } else if (pindex == 0) {
+                    android_touch_end(s, false, py);
+                }
                 break;
             }
             case AMOTION_EVENT_ACTION_CANCEL:
+                for (int i = 0; i < 4; ++i) { s->ptr_id[i] = -1; s->ptr_down[i] = false; s->ptr_pressed[i] = false; }
+                s->primary_ptr = -1;
                 android_touch_end(s, true, py);
                 break;
             default: return 0;
@@ -24569,6 +24699,20 @@ inline void android_feed_input(AndroidState* s) {
     in.pointer_hover = !in.touch_scrolling && (s->btn_down[0] || s->btn_released[0]);
     if (in.touch_scrolling || (!s->btn_down[0] && !s->btn_released[0])) {
         u->active = 0; u->active_scope_id = 0;
+    }
+    // 多指触点：坐标与鼠标同口径（物理像素 / 设备密度，不含 render_scale）
+    in.touch_count = 0;
+    for (int i = 0; i < 4; ++i) {
+        Input::TouchPoint& tp = in.touches[i];
+        const bool present = s->ptr_id[i] >= 0 || s->ptr_released[i];
+        tp.x = present ? s->ptr_x[i] / ds : 0.0f;
+        tp.y = present ? s->ptr_y[i] / ds : 0.0f;
+        tp.down = s->ptr_down[i];
+        tp.pressed = s->ptr_pressed[i];
+        tp.released = s->ptr_released[i];
+        if (tp.down) ++in.touch_count;
+        s->ptr_pressed[i] = false;
+        s->ptr_released[i] = false;
     }
     for (int i = 0; i < 3; ++i) { in.pressed[i] = s->btn_pressed[i]; in.released[i] = s->btn_released[i]; in.down[i] = s->btn_down[i]; }
     in.wheel = s->wheel;
