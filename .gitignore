@@ -1,0 +1,11 @@
+# 构建产物
+build/
+android/build/
+scratch/
+__pycache__/
+*.pyc
+*.obj
+*.pdb
+*.log
+*.exe
+*.apk

@@ -1,0 +1,10 @@
+{
+  "name": "蛇蛇大作战",
+  "application_id": "com.sudoevolve.snakebattle",
+  "version_name": "2.0.0",
+  "version_code": 2,
+  "sources": [
+    "main.cpp"
+  ],
+  "apk_name": "SnakeBattle"
+}
